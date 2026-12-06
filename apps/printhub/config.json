@@ -1,99 +1,14 @@
 {
-  "$schema": "https://schemas.runtipi.io/app-info.json",
   "name": "PrintHub",
   "id": "printhub",
   "available": true,
-  "short_desc": "Print server rumah (CUPS) agar printer bisa dipakai dari berbagai jaringan WiFi",
+  "short_desc": "Print server rumah berbasis CUPS",
   "author": "PrintHub",
   "port": 5142,
-  "categories": [
-    "utilities",
-    "network"
-  ],
-  "description": "PrintHub menggabungkan CUPS, web upload dan cetak, antrean, level tinta, profil AirPrint untuk iPhone, widget Homarr, dan status Proxmox dalam satu aplikasi. Port web 5142, IPP/CUPS di port 631.",
+  "categories": ["utilities"],
+  "description": "Print server rumah berbasis CUPS dengan web upload dan cetak.",
   "tipi_version": 1,
   "version": "1.0.0",
-  "source": "https://github.com/GANTI-USERNAME/printhub-appstore",
-  "exposable": true,
-  "supported_architectures": [
-    "amd64",
-    "arm64"
-  ],
-  "created_at": 1796600000000,
-  "updated_at": 1796600000000,
-  "form_fields": [
-    {
-      "type": "password",
-      "label": "Password admin CUPS (user: print)",
-      "required": true,
-      "env_variable": "CUPS_ADMIN_PASSWORD",
-      "min": 6,
-      "hint": "Dipakai untuk login Admin CUPS (http://IP:631/admin) dan oleh PrintHub"
-    },
-    {
-      "type": "fqdnip",
-      "label": "IP / hostname server untuk perangkat lain",
-      "required": false,
-      "env_variable": "PUBLIC_HOST",
-      "placeholder": "192.168.1.50",
-      "hint": "Disarankan diisi dengan IP tetap server. Kosong = otomatis mengikuti alamat yang dibuka di browser"
-    },
-    {
-      "type": "text",
-      "label": "Nama aplikasi",
-      "required": false,
-      "env_variable": "PRINTHUB_NAME",
-      "default": "PrintHub"
-    },
-    {
-      "type": "password",
-      "label": "Password untuk membuka web PrintHub (opsional)",
-      "required": false,
-      "env_variable": "PRINTHUB_PASSWORD",
-      "hint": "Kosongkan agar web bisa dibuka tanpa login. Username bebas"
-    },
-    {
-      "type": "text",
-      "label": "Proxmox URL (opsional)",
-      "required": false,
-      "env_variable": "PVE_URL",
-      "placeholder": "https://192.168.1.10:8006"
-    },
-    {
-      "type": "text",
-      "label": "Proxmox Token ID (opsional)",
-      "required": false,
-      "env_variable": "PVE_TOKEN_ID",
-      "placeholder": "printhub@pve!dashboard"
-    },
-    {
-      "type": "password",
-      "label": "Proxmox Token Secret (opsional)",
-      "required": false,
-      "env_variable": "PVE_TOKEN_SECRET"
-    },
-    {
-      "type": "text",
-      "label": "Nama node Proxmox (opsional)",
-      "required": false,
-      "env_variable": "PVE_NODE",
-      "placeholder": "pve"
-    },
-    {
-      "type": "text",
-      "label": "VMID / CTID tempat Runtipi berjalan (opsional)",
-      "required": false,
-      "env_variable": "PVE_VMID",
-      "placeholder": "105"
-    },
-    {
-      "type": "text",
-      "label": "Jenis guest Proxmox: qemu atau lxc (opsional)",
-      "required": false,
-      "env_variable": "PVE_GUEST_TYPE",
-      "default": "qemu",
-      "regex": "^(qemu|lxc)$",
-      "pattern_error": "Isi qemu atau lxc"
-    }
-  ]
+  "source": "https://github.com/maxnakinani/printhomehub",
+  "exposable": true
 }
