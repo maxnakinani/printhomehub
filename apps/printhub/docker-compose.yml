@@ -1,0 +1,2079 @@
+# PrintHub untuk Runtipi — port web 5142 (APP_PORT), IPP/CUPS 631
+# Seluruh file aplikasi disematkan di bagian `configs` paling bawah, jadi tidak ada file lain yang perlu disalin.
+#
+#   perangkat (WiFi mana pun) -> :5142 nginx (printhub-web) -> printhub-app --IPP--> printhub-cups -> printer
+#                             -> :631  printhub-cups (IPP langsung: Windows / macOS / iPhone)
+
+services:
+  printhub-cups:
+    image: olbat/cupsd:latest
+    container_name: printhub-cups
+    restart: unless-stopped
+    environment:
+      CUPS_ADMIN_PASSWORD: ${CUPS_ADMIN_PASSWORD}
+      TZ: ${TZ}
+    # Set password admin (user "print"), pasang cupsd.conf, lalu jalankan CUPS
+    command: >
+      sh -c 'echo "print:$${CUPS_ADMIN_PASSWORD}" | chpasswd &&
+             cp /printhub/cupsd.conf /etc/cups/cupsd.conf &&
+             exec /usr/sbin/cupsd -f'
+    ports:
+      - "631:631"
+    volumes:
+      - printhub-cups-config:/etc/cups
+      - printhub-cups-spool:/var/spool/cups
+      # Printer USB (setelah USB passthrough Proxmox -> VM/LXC): hapus tanda # pada 2 baris ini
+      # dan pada device_cgroup_rules di bawahnya.
+      # - /dev/bus/usb:/dev/bus/usb
+      # - /run/udev:/run/udev:ro
+    # device_cgroup_rules:
+    #   - "c 189:* rmw"
+    configs:
+      - source: ph_cupsd
+        target: /printhub/cupsd.conf
+
+  printhub-app:
+    image: python:3.12-alpine
+    container_name: printhub-app
+    restart: unless-stopped
+    depends_on:
+      - printhub-cups
+    working_dir: /app
+    command: ["python", "-u", "server.py"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      TZ: ${TZ}
+      PRINTHUB_NAME: ${PRINTHUB_NAME:-PrintHub}
+      PRINTHUB_PASSWORD: ${PRINTHUB_PASSWORD:-}
+      CUPS_HOST: printhub-cups
+      CUPS_PORT: "631"
+      CUPS_ADMIN_USER: print
+      CUPS_ADMIN_PASSWORD: ${CUPS_ADMIN_PASSWORD}
+      # IP/hostname server yang dipakai perangkat lain. Kosong = ikut alamat yang dibuka di browser.
+      PUBLIC_HOST: ${PUBLIC_HOST:-}
+      PUBLIC_WEB_PORT: ${APP_PORT}
+      PUBLIC_IPP_PORT: "631"
+      MAX_UPLOAD_MB: "50"
+      PROBE_INTERVAL: ${PROBE_INTERVAL:-10}
+      PROBE_TIMEOUT: ${PROBE_TIMEOUT:-3}
+      PVE_URL: ${PVE_URL:-}
+      PVE_TOKEN_ID: ${PVE_TOKEN_ID:-}
+      PVE_TOKEN_SECRET: ${PVE_TOKEN_SECRET:-}
+      PVE_NODE: ${PVE_NODE:-}
+      PVE_VMID: ${PVE_VMID:-}
+      PVE_GUEST_TYPE: ${PVE_GUEST_TYPE:-qemu}
+      PVE_VERIFY_SSL: "false"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/api/health',timeout=5)"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 15s
+    configs:
+      - source: ph_server
+        target: /app/server.py
+      - source: ph_ipp
+        target: /app/ipp.py
+      - source: ph_appjs
+        target: /app/static/app.js
+      - source: ph_css
+        target: /app/static/style.css
+      - source: ph_icon
+        target: /app/static/icon.svg
+      - source: ph_index
+        target: /app/static/index.html
+      - source: ph_manifest
+        target: /app/static/manifest.json
+      - source: ph_widget
+        target: /app/static/widget.html
+
+  printhub-web:
+    image: nginx:1.27-alpine
+    container_name: printhub-web
+    restart: unless-stopped
+    depends_on:
+      - printhub-app
+    configs:
+      - source: ph_nginx
+        target: /etc/nginx/conf.d/default.conf
+      - source: ph_appjs
+        target: /usr/share/printhub/app.js
+      - source: ph_css
+        target: /usr/share/printhub/style.css
+      - source: ph_icon
+        target: /usr/share/printhub/icon.svg
+      - source: ph_index
+        target: /usr/share/printhub/index.html
+      - source: ph_manifest
+        target: /usr/share/printhub/manifest.json
+      - source: ph_widget
+        target: /usr/share/printhub/widget.html
+    x-runtipi:
+      is_main: true
+      internal_port: 80
+
+volumes:
+  printhub-cups-config:
+  printhub-cups-spool:
+
+configs:
+  ph_server:
+    content: |
+      """
+      PrintHub — web print server di atas CUPS.
+
+      Hanya memakai pustaka standar Python, jadi container cukup `python:3.12-alpine`
+      tanpa `pip install`. Nginx berada di depan server ini (lihat nginx/default.conf.template).
+      """
+      import base64
+      import hmac
+      import json
+      import os
+      import re
+      import socket
+      import ssl
+      import threading
+      import time
+      import urllib.request
+      import uuid
+      from collections import deque
+      from concurrent.futures import ThreadPoolExecutor
+      from email import policy
+      from email.parser import BytesParser
+      from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+      from pathlib import Path
+      from urllib.parse import urlparse, unquote
+
+      from ipp import CupsClient, IPPError, parse_device_uri, probe_ipp
+
+      # ------------------------------------------------------------------ config
+      ENV = os.environ.get
+      CUPS = CupsClient(
+          host=ENV("CUPS_HOST", "cups"),
+          port=int(ENV("CUPS_PORT", "631")),
+          user=ENV("CUPS_ADMIN_USER", "print"),
+          password=ENV("CUPS_ADMIN_PASSWORD", "print"),
+      )
+      LISTEN_PORT = int(ENV("PRINTHUB_PORT", "8000"))
+      PUBLIC_HOST = ENV("PUBLIC_HOST", "").strip()          # IP/hostname yang dipakai perangkat lain
+      PUBLIC_WEB_PORT = ENV("PUBLIC_WEB_PORT", "8631")      # port nginx (web PrintHub)
+      PUBLIC_IPP_PORT = ENV("PUBLIC_IPP_PORT", "631")       # port CUPS yang dipublikasikan
+      SITE_NAME = ENV("PRINTHUB_NAME", "PrintHub")
+      PASSWORD = ENV("PRINTHUB_PASSWORD", "")               # kosong = tanpa login
+      MAX_UPLOAD_MB = int(ENV("MAX_UPLOAD_MB", "50"))
+      STATIC_DIR = Path(ENV("STATIC_DIR", Path(__file__).parent / "static"))
+      PROBE_INTERVAL = max(3.0, float(ENV("PROBE_INTERVAL", "10")))   # detik antar pemeriksaan printer
+      PROBE_TIMEOUT = max(1.0, float(ENV("PROBE_TIMEOUT", "3")))      # batas waktu menunggu printer
+
+      PVE = {
+          "url": ENV("PVE_URL", "").rstrip("/"),
+          "token_id": ENV("PVE_TOKEN_ID", ""),
+          "secret": ENV("PVE_TOKEN_SECRET", ""),
+          "node": ENV("PVE_NODE", ""),
+          "vmid": ENV("PVE_VMID", ""),
+          "verify": ENV("PVE_VERIFY_SSL", "false").lower() in ("1", "true", "yes"),
+      }
+
+      ALLOWED_EXT = {".pdf", ".jpg", ".jpeg", ".png", ".gif", ".tif", ".tiff", ".bmp",
+                     ".txt", ".ps", ".pwg", ".urf"}
+      NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,127}$$")
+      PUBLIC_PATHS = {"/api/health", "/api/widget", "/api/status", "/widget.html", "/icon.svg", "/widget.css"}
+      PUBLIC_PREFIXES = ("/api/status/",)   # ping per printer untuk Homarr tetap terbuka walau web diberi password
+
+
+      # ------------------------------------------------------------------ helpers
+      def parse_pages(text):
+          """'1-3,5' -> [(1,3),(5,5)]"""
+          ranges = []
+          for part in (text or "").replace(" ", "").split(","):
+              if not part:
+                  continue
+              m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+              if not m:
+                  raise ValueError(f"Format halaman tidak valid: '{part}' (contoh: 1-3,5)")
+              lo = int(m.group(1))
+              hi = int(m.group(2) or lo)
+              if lo < 1 or hi < lo:
+                  raise ValueError(f"Rentang halaman tidak valid: '{part}'")
+              ranges.append((lo, hi))
+          ranges.sort()
+          return ranges or None
+
+
+      def build_device_uri(address):
+          """Terima IP/hostname atau URI lengkap; kembalikan URI IPP."""
+          a = address.strip()
+          if "://" in a:
+              return a
+          return f"ipp://{a}/ipp/print"   # path standar IPP Everywhere / AirPrint
+
+
+      _pve_cache = {"t": 0, "data": None}
+      _pve_lock = threading.Lock()
+
+
+      def pve_get(path):
+          ctx = None if PVE["verify"] else ssl._create_unverified_context()
+          req = urllib.request.Request(
+              f"{PVE['url']}/api2/json{path}",
+              headers={"Authorization": f"PVEAPIToken={PVE['token_id']}={PVE['secret']}"},
+          )
+          with urllib.request.urlopen(req, timeout=6, context=ctx) as r:
+              return json.loads(r.read())["data"]
+
+
+      def proxmox_status():
+          if not (PVE["url"] and PVE["token_id"] and PVE["secret"] and PVE["node"]):
+              return {"enabled": False}
+          with _pve_lock:
+              if time.time() - _pve_cache["t"] < 15 and _pve_cache["data"]:
+                  return _pve_cache["data"]
+              out = {"enabled": True, "node": PVE["node"], "url": PVE["url"]}
+              try:
+                  n = pve_get(f"/nodes/{PVE['node']}/status")
+                  out["node_status"] = {
+                      "cpu": round(n.get("cpu", 0) * 100, 1),
+                      "mem_used": n.get("memory", {}).get("used", 0),
+                      "mem_total": n.get("memory", {}).get("total", 0),
+                      "uptime": n.get("uptime", 0),
+                      "pve": n.get("pveversion", ""),
+                  }
+                  if PVE["vmid"]:
+                      kind = "lxc" if ENV("PVE_GUEST_TYPE", "qemu") == "lxc" else "qemu"
+                      v = pve_get(f"/nodes/{PVE['node']}/{kind}/{PVE['vmid']}/status/current")
+                      out["guest"] = {
+                          "vmid": PVE["vmid"], "name": v.get("name", ""), "status": v.get("status", ""),
+                          "cpu": round(v.get("cpu", 0) * 100, 1),
+                          "mem_used": v.get("mem", 0), "mem_total": v.get("maxmem", 0),
+                          "uptime": v.get("uptime", 0),
+                      }
+              except Exception as e:  # noqa: BLE001 — tampilkan pesan apa adanya di UI
+                  out["error"] = f"Gagal menghubungi Proxmox API: {e}"
+              _pve_cache.update(t=time.time(), data=out)
+              return out
+
+
+      # ------------------------------------------------------------------ pemantauan status printer
+      # Alasan status IPP (printer-state-reasons) -> (tingkat, teks Indonesia)
+      REASONS = {
+          "media-jam": ("error", "Kertas macet"),
+          "media-empty": ("error", "Kertas habis"),
+          "media-needed": ("error", "Kertas perlu diisi"),
+          "media-low": ("warning", "Kertas hampir habis"),
+          "toner-empty": ("error", "Toner habis"),
+          "toner-low": ("warning", "Toner hampir habis"),
+          "marker-supply-empty": ("error", "Tinta/toner habis"),
+          "marker-supply-low": ("warning", "Tinta/toner hampir habis"),
+          "marker-waste-full": ("error", "Penampung limbah tinta penuh"),
+          "marker-waste-almost-full": ("warning", "Penampung limbah tinta hampir penuh"),
+          "developer-empty": ("error", "Developer habis"),
+          "developer-low": ("warning", "Developer hampir habis"),
+          "opc-life-over": ("error", "Drum/OPC habis masa pakai"),
+          "opc-near-eol": ("warning", "Drum/OPC hampir habis masa pakai"),
+          "fuser-over-temp": ("error", "Fuser terlalu panas"),
+          "fuser-under-temp": ("warning", "Fuser belum cukup panas"),
+          "cover-open": ("error", "Penutup printer terbuka"),
+          "door-open": ("error", "Pintu printer terbuka"),
+          "interlock-open": ("error", "Penutup pengaman terbuka"),
+          "input-tray-missing": ("error", "Tray kertas tidak terpasang"),
+          "output-tray-missing": ("error", "Tray keluaran tidak terpasang"),
+          "output-area-full": ("error", "Tray keluaran penuh"),
+          "output-area-almost-full": ("warning", "Tray keluaran hampir penuh"),
+          "offline-report": ("error", "Printer melaporkan offline"),
+          "shutdown": ("error", "Printer sedang mati"),
+          "paused": ("warning", "Antrean dijeda"),
+          "connecting-to-device": ("warning", "Sedang menghubungi printer"),
+          "timed-out": ("warning", "Printer time-out"),
+          "spool-area-full": ("error", "Ruang spool penuh"),
+          "moving-to-paused": ("warning", "Antrean sedang dijeda"),
+          "printer-stopped-partly": ("warning", "Printer berhenti sebagian"),
+          "cups-missing-filter": ("error", "Filter driver CUPS tidak ditemukan"),
+          "cups-insecure-filter": ("error", "Filter driver CUPS tidak aman"),
+      }
+      IGNORE_REASONS = {"none", "other", "cups-waiting-for-job-completed", "com.apple.print.recoverable"}
+      SEVERITY_SUFFIX = {"-error": "error", "-warning": "warning", "-report": "info"}
+
+
+      def reason_problem(reason):
+          """Kembalikan (tingkat, teks) atau None bila alasan hanya informasi."""
+          if reason in IGNORE_REASONS:
+              return None
+          base, sev = reason, None
+          for suffix, level in SEVERITY_SUFFIX.items():
+              if reason.endswith(suffix):
+                  base, sev = reason[: -len(suffix)], level
+                  break
+          if base in REASONS:
+              return REASONS[base]
+          if sev in ("error", "warning"):
+              return (sev, base.replace("-", " ").capitalize())
+          return None
+
+
+      def short_net_error(e):
+          if isinstance(e, (socket.timeout, TimeoutError)):
+              return "tidak ada balasan"
+          if isinstance(e, ConnectionRefusedError):
+              return "koneksi ditolak"
+          if isinstance(e, socket.gaierror):
+              return "nama host tidak ditemukan"
+          if isinstance(e, OSError) and getattr(e, "errno", None) in (113, 101, 10065):
+              return "tidak ada rute ke printer"
+          return str(e)[:60] or e.__class__.__name__
+
+
+      def marker_problems(markers):
+          out = []
+          for m in markers:
+              lvl = m.get("level")
+              name = str(m.get("name") or "Tinta")
+              if lvl is None or lvl < 0 or "waste" in name.lower() or "waste" in str(m.get("type", "")).lower():
+                  continue
+              if lvl <= 0:
+                  out.append(("error", f"{name} habis"))
+              elif lvl <= 10:
+                  out.append(("warning", f"{name} hampir habis ({lvl}%)"))
+          return out
+
+
+      def evaluate_printer(p, prev):
+          """Hitung status satu printer: online/offline dan daftar masalah."""
+          now = time.time()
+          problems = []          # [(tingkat, teks)]
+          conn, via, latency = "online", "cups", None
+          reasons = list(p["state_reasons"])
+          markers = p["markers"]
+          printing = p["state"] == "processing"
+          dev = parse_device_uri(p["device_uri"])
+          direct_state = None
+
+          if dev["kind"] == "ipp":
+              t0 = time.time()
+              try:
+                  info = probe_ipp(dev["host"], dev["port"], dev["path"], dev["tls"], PROBE_TIMEOUT)
+                  via, latency = "ipp", int((time.time() - t0) * 1000)
+                  reasons += [r for r in info["state_reasons"] if r not in reasons]
+                  if info["markers"]:
+                      markers = info["markers"]
+                  direct_state = info["state"]
+                  printing = printing or info["state"] == "processing"
+                  if info["state_message"] and info["state"] == "stopped":
+                      problems.append(("error", info["state_message"]))
+              except OSError as e:
+                  conn, via = "offline", "ipp"
+                  problems.append(("error", f"Printer tidak merespons di {dev['host']}:{dev['port']} ({short_net_error(e)})"))
+              except IPPError:
+                  via, latency = "tcp", int((time.time() - t0) * 1000)   # terjangkau, tetapi tidak menjawab IPP
+          elif dev["kind"] == "tcp":
+              t0 = time.time()
+              try:
+                  socket.create_connection((dev["host"], dev["port"]), timeout=PROBE_TIMEOUT).close()
+                  via, latency = "tcp", int((time.time() - t0) * 1000)
+              except OSError as e:
+                  conn, via = "offline", "tcp"
+                  problems.append(("error", f"Printer tidak merespons di {dev['host']}:{dev['port']} ({short_net_error(e)})"))
+
+          if conn == "online":
+              if direct_state == "stopped" and not any(s == "error" for s, _ in problems):
+                  problems.append(("error", "Printer melaporkan berhenti"))
+              for r in reasons:
+                  pr = reason_problem(r)
+                  if pr:
+                      problems.append(pr)
+              problems += marker_problems(markers)
+          else:
+              for r in reasons:      # alasan dari CUPS tetap berguna saat offline (mis. offline-report)
+                  pr = reason_problem(r)
+                  if pr and pr[1] not in {t for _, t in problems} and pr[0] == "error" and "offline" not in pr[1].lower():
+                      problems.append(pr)
+
+          can_resume = False
+          if p["state"] == "stopped":
+              can_resume = True
+              problems.append(("error", "Antrean CUPS berhenti — pekerjaan baru tertahan"))
+          elif not p["accepting"]:
+              can_resume = True
+              problems.append(("error", "CUPS menolak pekerjaan baru"))
+
+          seen, uniq = set(), []
+          for sev, text in problems:
+              if can_resume and text in ("Antrean dijeda", "Antrean sedang dijeda"):
+                  continue   # sudah tercakup oleh "Antrean CUPS berhenti"
+              if text not in seen:
+                  seen.add(text)
+                  uniq.append({"level": sev, "text": text})
+          uniq.sort(key=lambda x: 0 if x["level"] == "error" else 1)
+
+          if conn == "offline":
+              level, label = "offline", "Offline"
+          elif any(x["level"] == "error" for x in uniq):
+              level, label = "error", "Error"
+          elif uniq:
+              level, label = "warning", "Perhatian"
+          else:
+              level, label = "ok", "Mencetak" if printing else "Online"
+
+          same = prev and prev["level"] == level and prev["connection"] == conn
+          return {
+              "name": p["name"], "info": p["info"], "model": p["model"], "location": p["location"],
+              "connection": conn, "level": level, "label": label, "printing": printing,
+              "problems": uniq, "can_resume": can_resume, "via": via, "latency_ms": latency,
+              "markers": [m for m in markers if (m.get("level") is not None and m["level"] >= 0)],
+              "queued": p["queued"], "since": prev["since"] if same else now, "checked": now,
+          }
+
+
+      STATUS = {"t": 0.0, "cups": {"ok": False, "error": "Belum diperiksa"}, "printers": {}}
+      EVENTS = deque(maxlen=60)
+      _status_lock = threading.Lock()
+      _refresh_lock = threading.Lock()
+
+
+      def describe_change(prev, cur):
+          name = cur["info"] or cur["name"]
+          if cur["level"] == "offline":
+              return f"{name} offline"
+          if prev and prev["level"] == "offline":
+              return f"{name} kembali online" + ("" if cur["level"] == "ok" else f" ({cur['problems'][0]['text']})")
+          if cur["level"] in ("error", "warning"):
+              return f"{name}: {cur['problems'][0]['text']}"
+          return f"{name} kembali normal"
+
+
+      def refresh_status():
+          """Periksa semua printer (paralel) dan simpan hasilnya di cache."""
+          with _refresh_lock:
+              try:
+                  printers = CUPS.get_printers()
+              except IPPError as e:
+                  with _status_lock:
+                      STATUS.update(t=time.time(), cups={"ok": False, "error": str(e)}, printers={})
+                  return
+              with _status_lock:
+                  old = dict(STATUS["printers"])
+              with ThreadPoolExecutor(max_workers=max(1, min(8, len(printers) or 1))) as ex:
+                  results = list(ex.map(lambda p: evaluate_printer(p, old.get(p["name"])), printers))
+              new = {r["name"]: r for r in results}
+              with _status_lock:
+                  for name, cur in new.items():
+                      prev = old.get(name)
+                      if prev and (prev["level"] != cur["level"] or prev["connection"] != cur["connection"]):
+                          EVENTS.appendleft({"t": time.time(), "printer": name, "level": cur["level"],
+                                             "text": describe_change(prev, cur)})
+                      elif prev is None and STATUS["t"] and STATUS["cups"]["ok"]:
+                          EVENTS.appendleft({"t": time.time(), "printer": name, "level": cur["level"],
+                                             "text": f"{cur['info']} terdeteksi ({cur['label'].lower()})"})
+                  for name in old:
+                      if name not in new:
+                          EVENTS.appendleft({"t": time.time(), "printer": name, "level": "unknown",
+                                             "text": f"{old[name]['info']} dihapus dari CUPS"})
+                  STATUS.update(t=time.time(), cups={"ok": True, "error": ""}, printers=new)
+
+
+      def get_status():
+          with _status_lock:
+              age = time.time() - STATUS["t"]
+          if age > PROBE_INTERVAL * 3:      # monitor belum jalan / macet -> periksa sekarang
+              refresh_status()
+          with _status_lock:
+              return {
+                  "ok": STATUS["cups"]["ok"], "error": STATUS["cups"]["error"],
+                  "checked": STATUS["t"], "interval": PROBE_INTERVAL,
+                  "printers": sorted(STATUS["printers"].values(), key=lambda s: s["name"].lower()),
+                  "events": list(EVENTS)[:20],
+              }
+
+
+      def monitor_loop():
+          while True:
+              try:
+                  refresh_status()
+              except Exception as e:  # noqa: BLE001 — monitor tidak boleh mati
+                  print(f"monitor error: {e}", flush=True)
+              time.sleep(PROBE_INTERVAL)
+
+
+      def ios_profile(host, printer, port):
+          ident = f"local.printhub.{re.sub(r'[^A-Za-z0-9]', '', host)}.{printer}"
+          pl_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"airprint:{host}:{printer}")).upper()
+          root_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"profile:{host}:{printer}")).upper()
+          esc = lambda s: (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+          return f"""<?xml version="1.0" encoding="UTF-8"?>
+      <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+      <plist version="1.0">
+      <dict>
+        <key>PayloadContent</key>
+        <array>
+          <dict>
+            <key>AirPrint</key>
+            <array>
+              <dict>
+                <key>IPAddress</key><string>{esc(host)}</string>
+                <key>ResourcePath</key><string>printers/{esc(printer)}</string>
+                <key>Port</key><integer>{int(port)}</integer>
+                <key>ForceTLS</key><false/>
+              </dict>
+            </array>
+            <key>PayloadType</key><string>com.apple.airprint</string>
+            <key>PayloadIdentifier</key><string>{esc(ident)}.airprint</string>
+            <key>PayloadUUID</key><string>{pl_uuid}</string>
+            <key>PayloadVersion</key><integer>1</integer>
+            <key>PayloadDisplayName</key><string>AirPrint {esc(printer)}</string>
+          </dict>
+        </array>
+        <key>PayloadDisplayName</key><string>{esc(SITE_NAME)} – {esc(printer)}</string>
+        <key>PayloadDescription</key><string>Menambahkan printer {esc(printer)} dari {esc(SITE_NAME)} ({esc(host)}) agar bisa dipakai dari jaringan WiFi mana pun yang bisa menjangkau server.</string>
+        <key>PayloadIdentifier</key><string>{esc(ident)}</string>
+        <key>PayloadType</key><string>Configuration</string>
+        <key>PayloadUUID</key><string>{root_uuid}</string>
+        <key>PayloadVersion</key><integer>1</integer>
+      </dict>
+      </plist>
+      """
+
+
+      # ------------------------------------------------------------------ handler
+      class Handler(BaseHTTPRequestHandler):
+          server_version = "PrintHub/1.0"
+          protocol_version = "HTTP/1.1"
+
+          def log_message(self, fmt, *args):
+              print(f"[{self.log_date_time_string()}] {self.address_string()} {fmt % args}", flush=True)
+
+          # -- utils
+          def public_host(self):
+              if PUBLIC_HOST:
+                  return PUBLIC_HOST
+              h = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "localhost"
+              h = h.split(",")[0].strip()
+              if h.startswith("["):                 # IPv6 [::1]:8631
+                  return h.split("]")[0] + "]"
+              return h.split(":")[0]
+
+          def send_json(self, obj, status=200):
+              body = json.dumps(obj, ensure_ascii=False).encode()
+              self.send_response(status)
+              self.send_header("Content-Type", "application/json; charset=utf-8")
+              self.send_header("Content-Length", str(len(body)))
+              self.send_header("Cache-Control", "no-store")
+              self.end_headers()
+              self.wfile.write(body)
+
+          def send_error_json(self, msg, status=400):
+              self.send_json({"ok": False, "error": msg}, status)
+
+          def read_body(self):
+              length = int(self.headers.get("Content-Length") or 0)
+              if length > MAX_UPLOAD_MB * 1024 * 1024:
+                  raise ValueError(f"File terlalu besar (maks {MAX_UPLOAD_MB} MB)")
+              return self.rfile.read(length) if length else b""
+
+          def read_json(self):
+              raw = self.read_body()
+              return json.loads(raw or b"{}")
+
+          def authorized(self, path):
+              if not PASSWORD or path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIXES):
+                  return True
+              auth = self.headers.get("Authorization", "")
+              if auth.startswith("Basic "):
+                  try:
+                      _user, _, pw = base64.b64decode(auth[6:]).decode().partition(":")
+                      return hmac.compare_digest(pw, PASSWORD)
+                  except Exception:  # noqa: BLE001
+                      return False
+              return False
+
+          def deny(self):
+              self.send_response(401)
+              self.send_header("WWW-Authenticate", f'Basic realm="{SITE_NAME}"')
+              self.send_header("Content-Length", "0")
+              self.end_headers()
+
+          # -- routing
+          def do_GET(self):
+              path = unquote(urlparse(self.path).path)
+              if not self.authorized(path):
+                  return self.deny()
+              try:
+                  if path == "/api/health":
+                      try:
+                          CUPS.get_printers()
+                          return self.send_json({"ok": True, "cups": "up"})
+                      except IPPError as e:
+                          return self.send_json({"ok": False, "cups": "down", "error": str(e)}, 503)
+                  if path == "/api/config":
+                      return self.send_json({
+                          "name": SITE_NAME, "host": self.public_host(),
+                          "web_port": PUBLIC_WEB_PORT, "ipp_port": PUBLIC_IPP_PORT,
+                          "max_upload_mb": MAX_UPLOAD_MB, "allowed": sorted(ALLOWED_EXT),
+                          "cups_admin": f"http://{self.public_host()}:{PUBLIC_IPP_PORT}/admin",
+                          "proxmox": bool(PVE["url"]),
+                      })
+                  if path == "/api/printers":
+                      st = get_status()
+                      by_name = {s["name"]: s for s in st["printers"]}
+                      printers = CUPS.get_printers()
+                      for p in printers:
+                          p["status"] = by_name.get(p["name"])
+                      return self.send_json({"ok": True, "printers": printers, "events": st["events"],
+                                             "checked": st["checked"], "interval": st["interval"]})
+                  if path in ("/api/status", "/api/widget"):
+                      st = get_status()
+                      st["active_jobs"] = sum(s["queued"] for s in st["printers"])
+                      return self.send_json(st, 200 if st["ok"] else 503)
+                  m = re.fullmatch(r"/api/status/([^/]+)", path)
+                  if m:
+                      # Ping per printer (Homarr): 200 = online dan tanpa error, 503 = offline / error, 404 = tidak ada
+                      st = get_status()
+                      if not st["ok"]:
+                          return self.send_json({"ok": False, "error": st["error"]}, 503)
+                      cur = next((s for s in st["printers"] if s["name"] == m.group(1)), None)
+                      if cur is None:
+                          return self.send_json({"ok": False, "error": "Printer tidak ditemukan"}, 404)
+                      healthy = cur["level"] in ("ok", "warning")
+                      return self.send_json({"ok": healthy, **cur}, 200 if healthy else 503)
+                  if path == "/api/jobs":
+                      active = CUPS.get_jobs("not-completed")
+                      done = CUPS.get_jobs("completed", limit=200)
+                      done.sort(key=lambda j: j["id"], reverse=True)
+                      return self.send_json({"ok": True, "active": active, "recent": done[:15]})
+                  if path == "/api/proxmox":
+                      return self.send_json(proxmox_status())
+                  m = re.fullmatch(r"/api/connect/([^/]+)", path)
+                  if m:
+                      name = m.group(1)
+                      if not NAME_RE.match(name):
+                          return self.send_error_json("Nama printer tidak valid")
+                      h = self.public_host()
+                      return self.send_json({
+                          "printer": name, "host": h,
+                          "ipp": f"ipp://{h}:{PUBLIC_IPP_PORT}/printers/{name}",
+                          "http": f"http://{h}:{PUBLIC_IPP_PORT}/printers/{name}",
+                          "web": f"http://{h}:{PUBLIC_WEB_PORT}/",
+                          "ios_profile": f"/api/ios/{name}.mobileconfig",
+                      })
+                  m = re.fullmatch(r"/api/ios/([^/]+)\.mobileconfig", path)
+                  if m:
+                      name = m.group(1)
+                      if not NAME_RE.match(name):
+                          return self.send_error_json("Nama printer tidak valid")
+                      body = ios_profile(self.public_host(), name, PUBLIC_IPP_PORT).encode()
+                      self.send_response(200)
+                      self.send_header("Content-Type", "application/x-apple-aspen-config")
+                      self.send_header("Content-Disposition", f'attachment; filename="{name}.mobileconfig"')
+                      self.send_header("Content-Length", str(len(body)))
+                      self.end_headers()
+                      return self.wfile.write(body)
+                  return self.serve_static(path)
+              except IPPError as e:
+                  return self.send_error_json(str(e), 502)
+
+          def do_POST(self):
+              path = unquote(urlparse(self.path).path)
+              if not self.authorized(path):
+                  return self.deny()
+              try:
+                  if path == "/api/print":
+                      return self.handle_print()
+                  m = re.fullmatch(r"/api/jobs/(\d+)/cancel", path)
+                  if m:
+                      CUPS.cancel_job(int(m.group(1)))
+                      return self.send_json({"ok": True})
+                  m = re.fullmatch(r"/api/printers/([^/]+)/resume", path)
+                  if m:
+                      name = m.group(1)
+                      if not NAME_RE.match(name):
+                          return self.send_error_json("Nama printer tidak valid")
+                      CUPS.resume_printer(name)
+                      refresh_status()
+                      return self.send_json({"ok": True})
+                  m = re.fullmatch(r"/api/printers/([^/]+)/share", path)
+                  if m:
+                      name = m.group(1)
+                      if not NAME_RE.match(name):
+                          return self.send_error_json("Nama printer tidak valid")
+                      data = self.read_json()
+                      CUPS.set_shared(name, bool(data.get("shared", True)))
+                      return self.send_json({"ok": True})
+                  if path == "/api/printers":
+                      return self.handle_add_printer()
+                  return self.send_error_json("Tidak ditemukan", 404)
+              except ValueError as e:
+                  return self.send_error_json(str(e))
+              except IPPError as e:
+                  return self.send_error_json(str(e), 502)
+
+          # -- actions
+          def handle_print(self):
+              ctype = self.headers.get("Content-Type", "")
+              if "multipart/form-data" not in ctype:
+                  raise ValueError("Harus multipart/form-data")
+              body = self.read_body()
+              msg = BytesParser(policy=policy.HTTP).parsebytes(
+                  b"Content-Type: " + ctype.encode() + b"\r\nMIME-Version: 1.0\r\n\r\n" + body)
+              fields, files = {}, []
+              for part in msg.iter_parts():
+                  name = part.get_param("name", header="content-disposition")
+                  filename = part.get_filename()
+                  payload = part.get_payload(decode=True) or b""
+                  if filename:
+                      files.append((filename, payload))
+                  elif name:
+                      fields[name] = payload.decode("utf-8", errors="replace").strip()
+              if not files:
+                  raise ValueError("Pilih file yang akan dicetak")
+              printer = fields.get("printer", "")
+              if not NAME_RE.match(printer):
+                  raise ValueError("Pilih printer")
+              copies = int(fields.get("copies") or 1)
+              sides = fields.get("sides") or None
+              if sides not in (None, "one-sided", "two-sided-long-edge", "two-sided-short-edge"):
+                  raise ValueError("Opsi sisi tidak valid")
+              color = fields.get("color") or None
+              if color not in (None, "color", "monochrome"):
+                  raise ValueError("Opsi warna tidak valid")
+              pages = parse_pages(fields.get("pages"))
+              fit = fields.get("fit") in ("1", "true", "on")
+              user = re.sub(r"[^\w .@-]", "", fields.get("user", ""))[:60] or "printhub"
+
+              results = []
+              for filename, data in files:
+                  ext = os.path.splitext(filename.lower())[1]
+                  if ext not in ALLOWED_EXT:
+                      results.append({"file": filename, "ok": False,
+                                      "error": f"Format {ext or '?'} tidak didukung — ekspor ke PDF dulu"})
+                      continue
+                  if not data:
+                      results.append({"file": filename, "ok": False, "error": "File kosong"})
+                      continue
+                  try:
+                      job_id = CUPS.print_job(printer, data, filename, user=user, copies=copies,
+                                              sides=sides, color_mode=color, page_ranges=pages,
+                                              fit_to_page=fit)
+                      results.append({"file": filename, "ok": True, "job_id": job_id})
+                  except IPPError as e:
+                      results.append({"file": filename, "ok": False, "error": str(e)})
+              ok = any(r["ok"] for r in results)
+              return self.send_json({"ok": ok, "results": results}, 200 if ok else 400)
+
+          def handle_add_printer(self):
+              d = self.read_json()
+              name = (d.get("name") or "").strip().replace(" ", "_")
+              if not NAME_RE.match(name):
+                  raise ValueError("Nama printer hanya boleh huruf, angka, _ - . (tanpa spasi)")
+              address = (d.get("address") or "").strip()
+              if not address:
+                  raise ValueError("Isi IP printer atau URI perangkat")
+              uri = build_device_uri(address)
+              driver = d.get("driver") or "driverless"
+              if driver == "driverless":
+                  ppd = f"driverless:{uri}"
+              elif driver == "raw":
+                  ppd = "raw"
+              else:
+                  ppd = driver   # nama PPD/model CUPS yang ditulis manual
+              CUPS.add_printer(name, uri, ppd, info=d.get("info", ""), location=d.get("location", ""))
+              return self.send_json({"ok": True, "name": name, "device_uri": uri})
+
+          # -- static (dipakai bila server dijalankan tanpa nginx)
+          def serve_static(self, path):
+              if path == "/":
+                  path = "/index.html"
+              target = (STATIC_DIR / path.lstrip("/")).resolve()
+              if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+                  return self.send_error_json("Tidak ditemukan", 404)
+              types = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css",
+                       ".svg": "image/svg+xml", ".json": "application/manifest+json", ".png": "image/png"}
+              body = target.read_bytes()
+              self.send_response(200)
+              self.send_header("Content-Type", types.get(target.suffix, "application/octet-stream"))
+              self.send_header("Content-Length", str(len(body)))
+              self.end_headers()
+              self.wfile.write(body)
+
+
+      def main():
+          threading.Thread(target=monitor_loop, name="monitor", daemon=True).start()
+          srv = ThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), Handler)
+          print(f"{SITE_NAME} berjalan di :{LISTEN_PORT} (CUPS: {CUPS.host}:{CUPS.port})", flush=True)
+          srv.serve_forever()
+
+
+      if __name__ == "__main__":
+          main()
+
+  ph_ipp:
+    content: |
+      """
+      Klien IPP minimal (hanya pustaka standar Python) untuk berbicara dengan CUPS.
+
+      Mendukung operasi yang dipakai PrintHub:
+        - CUPS-Get-Printers, Get-Printer-Attributes
+        - Get-Jobs, Print-Job, Cancel-Job
+        - CUPS-Add-Modify-Printer (tambah printer & aktifkan "share")
+      """
+      import base64
+      import http.client
+      import itertools
+      import ssl
+      import struct
+      from urllib.parse import urlparse
+
+      # --- Kode operasi ---
+      OP_PRINT_JOB = 0x0002
+      OP_CANCEL_JOB = 0x0008
+      OP_GET_JOBS = 0x000A
+      OP_GET_PRINTER_ATTRIBUTES = 0x000B
+      OP_RESUME_PRINTER = 0x0011
+      OP_CUPS_GET_PRINTERS = 0x4002
+      OP_CUPS_ADD_MODIFY_PRINTER = 0x4003
+      OP_CUPS_ACCEPT_JOBS = 0x4008
+
+      # --- Tag grup ---
+      TAG_OPERATION = 0x01
+      TAG_JOB = 0x02
+      TAG_END = 0x03
+      TAG_PRINTER = 0x04
+      TAG_UNSUPPORTED = 0x05
+
+      # --- Tag nilai ---
+      T_INTEGER = 0x21
+      T_BOOLEAN = 0x22
+      T_ENUM = 0x23
+      T_OCTET = 0x30
+      T_DATETIME = 0x31
+      T_RESOLUTION = 0x32
+      T_RANGE = 0x33
+      T_BEGIN_COLLECTION = 0x34
+      T_END_COLLECTION = 0x37
+      T_TEXT = 0x41
+      T_NAME = 0x42
+      T_KEYWORD = 0x44
+      T_URI = 0x45
+      T_CHARSET = 0x47
+      T_LANGUAGE = 0x48
+      T_MIMETYPE = 0x49
+      T_MEMBER_NAME = 0x4A
+
+      PRINTER_STATES = {3: "idle", 4: "processing", 5: "stopped"}
+      JOB_STATES = {
+          3: "pending", 4: "held", 5: "processing", 6: "stopped",
+          7: "canceled", 8: "aborted", 9: "completed",
+      }
+
+      _request_ids = itertools.count(1)
+
+
+      class IPPError(Exception):
+          def __init__(self, message, status=None):
+              super().__init__(message)
+              self.status = status
+
+
+      # ---------------------------------------------------------------- encoding
+      def _encode_value(tag, value):
+          if tag in (T_INTEGER, T_ENUM):
+              return struct.pack(">i", int(value))
+          if tag == T_BOOLEAN:
+              return b"\x01" if value else b"\x00"
+          if tag == T_RANGE:
+              lo, hi = value
+              return struct.pack(">ii", int(lo), int(hi))
+          if isinstance(value, bytes):
+              return value
+          return str(value).encode("utf-8")
+
+
+      def _encode_attr(tag, name, values):
+          if not isinstance(values, (list, tuple)) or (tag == T_RANGE and values and isinstance(values[0], int)):
+              values = [values]
+          out = bytearray()
+          for i, v in enumerate(values):
+              n = name.encode("utf-8") if i == 0 else b""
+              data = _encode_value(tag, v)
+              out += struct.pack(">bH", tag, len(n)) + n + struct.pack(">H", len(data)) + data
+          return bytes(out)
+
+
+      def encode_request(operation, groups, request_id=None):
+          """groups: list of (group_tag, [(value_tag, name, value_or_values), ...])"""
+          rid = request_id or next(_request_ids)
+          out = bytearray(struct.pack(">bbhi", 2, 0, operation, rid))
+          for gtag, attrs in groups:
+              out.append(gtag)
+              for tag, name, val in attrs:
+                  out += _encode_attr(tag, name, val)
+          out.append(TAG_END)
+          return bytes(out)
+
+
+      # ---------------------------------------------------------------- decoding
+      def _decode_value(tag, data):
+          if tag in (T_INTEGER, T_ENUM) and len(data) == 4:
+              return struct.unpack(">i", data)[0]
+          if tag == T_BOOLEAN and len(data) == 1:
+              return data != b"\x00"
+          if tag == T_RANGE and len(data) == 8:
+              return struct.unpack(">ii", data)
+          if tag == T_RESOLUTION and len(data) == 9:
+              return struct.unpack(">iib", data)
+          if tag in (T_OCTET, T_DATETIME):
+              return data
+          if tag in (0x10, 0x12, 0x13, 0x15, 0x16, 0x17):  # out-of-band: unsupported/unknown/no-value...
+              return None
+          return data.decode("utf-8", errors="replace")
+
+
+      def decode_response(data):
+          """Kembalikan (status_code, request_id, [ (group_tag, {name: [values]}) ... ])."""
+          if len(data) < 8:
+              raise IPPError("Respons IPP terlalu pendek")
+          _maj, _min, status, rid = struct.unpack(">bbhi", data[:8])
+          pos = 8
+          groups = []
+          current = None
+          last_name = None
+          depth = 0  # kedalaman koleksi; atribut di dalam koleksi diabaikan
+          while pos < len(data):
+              tag = data[pos]
+              pos += 1
+              if tag == TAG_END:
+                  break
+              if tag < 0x10:  # delimiter grup baru
+                  current = {}
+                  groups.append((tag, current))
+                  last_name = None
+                  continue
+              if tag == 0x7F:  # extended tag
+                  pos += 4
+              (nlen,) = struct.unpack(">H", data[pos:pos + 2])
+              pos += 2
+              name = data[pos:pos + nlen].decode("utf-8", errors="replace")
+              pos += nlen
+              (vlen,) = struct.unpack(">H", data[pos:pos + 2])
+              pos += 2
+              raw = data[pos:pos + vlen]
+              pos += vlen
+
+              if tag == T_BEGIN_COLLECTION:
+                  if depth == 0 and name:
+                      last_name = name
+                      current.setdefault(name, []).append({})
+                  depth += 1
+                  continue
+              if tag == T_END_COLLECTION:
+                  depth = max(0, depth - 1)
+                  continue
+              if depth > 0:
+                  continue  # isi koleksi tidak dibutuhkan PrintHub
+              if current is None:
+                  current = {}
+                  groups.append((TAG_OPERATION, current))
+              if name:
+                  last_name = name
+                  current.setdefault(name, []).append(_decode_value(tag, raw))
+              elif last_name:
+                  current[last_name].append(_decode_value(tag, raw))
+          return status, rid, groups
+
+
+      def status_ok(status):
+          return 0 <= status < 0x0100
+
+
+      STATUS_TEXT = {
+          0x0400: "client-error-bad-request",
+          0x0401: "client-error-forbidden",
+          0x0402: "client-error-not-authenticated",
+          0x0403: "client-error-not-authorized",
+          0x0404: "client-error-not-possible",
+          0x0406: "client-error-not-found",
+          0x040A: "client-error-document-format-not-supported",
+          0x0500: "server-error-internal-error",
+          0x0506: "server-error-not-accepting-jobs",
+          0x0507: "server-error-busy",
+      }
+
+
+      # ---------------------------------------------------------------- client
+      class CupsClient:
+          def __init__(self, host="cups", port=631, user=None, password=None, timeout=20):
+              self.host = host
+              self.port = int(port)
+              self.user = user
+              self.password = password
+              self.timeout = timeout
+
+          # URI yang dikirim ke CUPS (bagian path yang penting)
+          def printer_uri(self, name):
+              return f"ipp://localhost/printers/{name}"
+
+          def _op_attrs(self, extra=()):
+              return [
+                  (T_CHARSET, "attributes-charset", "utf-8"),
+                  (T_LANGUAGE, "attributes-natural-language", "en"),
+                  *extra,
+              ]
+
+          def request(self, operation, groups, document=None, path="/", auth=False):
+              body = encode_request(operation, groups)
+              conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+              headers = {"Content-Type": "application/ipp"}
+              if auth and self.user:
+                  token = base64.b64encode(f"{self.user}:{self.password or ''}".encode()).decode()
+                  headers["Authorization"] = f"Basic {token}"
+              payload = body + (document or b"")
+              try:
+                  conn.request("POST", path, body=payload, headers=headers)
+                  resp = conn.getresponse()
+                  data = resp.read()
+              except OSError as e:
+                  raise IPPError(f"Tidak bisa terhubung ke CUPS di {self.host}:{self.port} ({e})")
+              finally:
+                  conn.close()
+              if resp.status == 401:
+                  raise IPPError("CUPS menolak login admin (cek CUPS_ADMIN_USER / CUPS_ADMIN_PASSWORD)", 401)
+              if resp.status == 426:
+                  raise IPPError("CUPS meminta enkripsi (pastikan 'DefaultEncryption Never' di cupsd.conf)", 426)
+              if resp.status != 200:
+                  raise IPPError(f"CUPS membalas HTTP {resp.status}", resp.status)
+              status, _rid, groups = decode_response(data)
+              if not status_ok(status):
+                  msg = ""
+                  for gtag, attrs in groups:
+                      if gtag == TAG_OPERATION and "status-message" in attrs:
+                          msg = attrs["status-message"][0]
+                  code = STATUS_TEXT.get(status, hex(status))
+                  raise IPPError(f"{code}: {msg}".strip(": "), status)
+              return groups
+
+          # ---- operasi tingkat tinggi
+          def get_printers(self):
+              req = [
+                  "printer-name", "printer-info", "printer-location", "printer-make-and-model",
+                  "printer-state", "printer-state-message", "printer-state-reasons",
+                  "printer-is-accepting-jobs", "printer-is-shared", "device-uri",
+                  "queued-job-count", "printer-type", "marker-names", "marker-levels",
+                  "marker-colors", "sides-supported", "media-default", "color-supported",
+              ]
+              groups = self.request(OP_CUPS_GET_PRINTERS, [
+                  (TAG_OPERATION, self._op_attrs([(T_KEYWORD, "requested-attributes", req)])),
+              ])
+              printers = []
+              for gtag, a in groups:
+                  if gtag != TAG_PRINTER or "printer-name" not in a:
+                      continue
+                  g = lambda k, d=None: (a.get(k) or [d])[0]
+                  state = g("printer-state", 3)
+                  printers.append({
+                      "name": g("printer-name"),
+                      "info": g("printer-info") or g("printer-name"),
+                      "location": g("printer-location") or "",
+                      "model": g("printer-make-and-model") or "",
+                      "state": PRINTER_STATES.get(state, str(state)),
+                      "state_message": g("printer-state-message") or "",
+                      "state_reasons": [r for r in a.get("printer-state-reasons", []) if r and r != "none"],
+                      "accepting": bool(g("printer-is-accepting-jobs", True)),
+                      "shared": bool(g("printer-is-shared", False)),
+                      "device_uri": g("device-uri") or "",
+                      "queued": g("queued-job-count", 0) or 0,
+                      "duplex": any(s and s.startswith("two-sided") for s in a.get("sides-supported", [])),
+                      "color": bool(g("color-supported", False)),
+                      "markers": [
+                          {"name": n, "level": l, "color": c}
+                          for n, l, c in zip(a.get("marker-names", []), a.get("marker-levels", []),
+                                             a.get("marker-colors", []) + [""] * 20)
+                      ],
+                  })
+              printers.sort(key=lambda p: p["name"].lower())
+              return printers
+
+          def get_jobs(self, which="not-completed", limit=50):
+              req = ["job-id", "job-name", "job-state", "job-printer-uri", "job-originating-user-name",
+                     "time-at-creation", "time-at-completed", "job-k-octets", "job-state-reasons",
+                     "job-media-sheets-completed"]
+              groups = self.request(OP_GET_JOBS, [
+                  (TAG_OPERATION, self._op_attrs([
+                      (T_URI, "printer-uri", "ipp://localhost/"),
+                      (T_NAME, "requesting-user-name", "printhub"),
+                      (T_KEYWORD, "which-jobs", which),
+                      (T_BOOLEAN, "my-jobs", False),
+                      (T_INTEGER, "limit", limit),
+                      (T_KEYWORD, "requested-attributes", req),
+                  ])),
+              ])
+              jobs = []
+              for gtag, a in groups:
+                  if gtag != TAG_JOB or "job-id" not in a:
+                      continue
+                  g = lambda k, d=None: (a.get(k) or [d])[0]
+                  puri = g("job-printer-uri") or ""
+                  st = g("job-state", 3)
+                  jobs.append({
+                      "id": g("job-id"),
+                      "name": g("job-name") or "(tanpa nama)",
+                      "state": JOB_STATES.get(st, str(st)),
+                      "printer": puri.rsplit("/", 1)[-1],
+                      "user": g("job-originating-user-name") or "",
+                      "created": g("time-at-creation"),
+                      "completed": g("time-at-completed"),
+                      "size_kb": g("job-k-octets"),
+                      "sheets": g("job-media-sheets-completed"),
+                  })
+              return jobs
+
+          def print_job(self, printer, data, job_name, user="printhub", copies=1,
+                        sides=None, color_mode=None, page_ranges=None, fit_to_page=False,
+                        document_format="application/octet-stream"):
+              op = self._op_attrs([
+                  (T_URI, "printer-uri", self.printer_uri(printer)),
+                  (T_NAME, "requesting-user-name", user or "printhub"),
+                  (T_NAME, "job-name", job_name[:200] or "dokumen"),
+                  (T_MIMETYPE, "document-format", document_format),
+              ])
+              job = [(T_INTEGER, "copies", max(1, min(int(copies or 1), 99)))]
+              if sides:
+                  job.append((T_KEYWORD, "sides", sides))
+              if color_mode:
+                  job.append((T_KEYWORD, "print-color-mode", color_mode))
+              if page_ranges:
+                  job.append((T_RANGE, "page-ranges", page_ranges))
+              if fit_to_page:
+                  job.append((T_KEYWORD, "print-scaling", "fit"))
+                  job.append((T_BOOLEAN, "fit-to-page", True))
+              groups = self.request(OP_PRINT_JOB, [(TAG_OPERATION, op), (TAG_JOB, job)],
+                                    document=data, path=f"/printers/{printer}")
+              for gtag, a in groups:
+                  if gtag == TAG_JOB and "job-id" in a:
+                      return a["job-id"][0]
+              return None
+
+          def cancel_job(self, job_id):
+              self.request(OP_CANCEL_JOB, [(TAG_OPERATION, self._op_attrs([
+                  (T_URI, "printer-uri", "ipp://localhost/"),
+                  (T_INTEGER, "job-id", int(job_id)),
+                  (T_NAME, "requesting-user-name", self.user or "printhub"),
+              ]))], path="/jobs/", auth=True)
+
+          def set_shared(self, printer, shared=True):
+              self.request(OP_CUPS_ADD_MODIFY_PRINTER, [
+                  (TAG_OPERATION, self._op_attrs([
+                      (T_URI, "printer-uri", self.printer_uri(printer)),
+                      (T_NAME, "requesting-user-name", self.user or "root"),
+                  ])),
+                  (TAG_PRINTER, [(T_BOOLEAN, "printer-is-shared", bool(shared))]),
+              ], path="/admin/", auth=True)
+
+          def resume_printer(self, printer):
+              """Lanjutkan antrean yang berhenti dan terima kembali pekerjaan baru."""
+              attrs = [(TAG_OPERATION, self._op_attrs([
+                  (T_URI, "printer-uri", self.printer_uri(printer)),
+                  (T_NAME, "requesting-user-name", self.user or "root"),
+              ]))]
+              self.request(OP_RESUME_PRINTER, attrs, path="/admin/", auth=True)
+              self.request(OP_CUPS_ACCEPT_JOBS, attrs, path="/admin/", auth=True)
+
+          def add_printer(self, name, device_uri, ppd_name, info="", location=""):
+              self.request(OP_CUPS_ADD_MODIFY_PRINTER, [
+                  (TAG_OPERATION, self._op_attrs([
+                      (T_URI, "printer-uri", self.printer_uri(name)),
+                      (T_NAME, "requesting-user-name", self.user or "root"),
+                      (T_NAME, "ppd-name", ppd_name),
+                  ])),
+                  (TAG_PRINTER, [
+                      (T_URI, "device-uri", device_uri),
+                      (T_TEXT, "printer-info", info or name),
+                      (T_TEXT, "printer-location", location),
+                      (T_BOOLEAN, "printer-is-accepting-jobs", True),
+                      (T_ENUM, "printer-state", 3),
+                      (T_BOOLEAN, "printer-is-shared", True),
+                  ]),
+              ], path="/admin/", auth=True)
+
+
+      # ---------------------------------------------------------------- status langsung ke printer
+      def parse_device_uri(uri):
+          """Pecah device-uri CUPS. kind: 'ipp' (bisa ditanya via IPP), 'tcp' (cukup uji koneksi), 'local' (USB dll.)."""
+          u = urlparse(uri or "")
+          scheme = (u.scheme or "").lower()
+          if scheme in ("ipp", "ipps", "http", "https") and u.hostname:
+              tls = scheme in ("ipps", "https")
+              default = {"ipp": 631, "ipps": 631, "http": 80, "https": 443}[scheme]
+              path = (u.path or "/") + (("?" + u.query) if u.query else "")
+              return {"kind": "ipp", "host": u.hostname, "port": u.port or default, "path": path, "tls": tls}
+          if scheme in ("socket", "lpd") and u.hostname:
+              return {"kind": "tcp", "host": u.hostname, "port": u.port or (9100 if scheme == "socket" else 515)}
+          return {"kind": "local"}
+
+
+      def probe_ipp(host, port, path="/", tls=False, timeout=3.0):
+          """
+          Tanya printer langsung lewat IPP (Get-Printer-Attributes).
+          - OSError / TimeoutError  -> printer tidak terjangkau (offline)
+          - IPPError                -> printer terjangkau tetapi tidak menjawab IPP dengan benar
+          """
+          uri = f"{'ipps' if tls else 'ipp'}://{host}:{port}{path}"
+          attrs = ["printer-state", "printer-state-reasons", "printer-state-message",
+                   "marker-names", "marker-levels", "marker-colors", "marker-types"]
+          body = encode_request(OP_GET_PRINTER_ATTRIBUTES, [(TAG_OPERATION, [
+              (T_CHARSET, "attributes-charset", "utf-8"),
+              (T_LANGUAGE, "attributes-natural-language", "en"),
+              (T_URI, "printer-uri", uri),
+              (T_KEYWORD, "requested-attributes", attrs),
+          ])])
+          if tls:
+              conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl._create_unverified_context())
+          else:
+              conn = http.client.HTTPConnection(host, port, timeout=timeout)
+          try:
+              conn.request("POST", path, body=body, headers={"Content-Type": "application/ipp"})
+              resp = conn.getresponse()
+              data = resp.read()
+          except http.client.HTTPException as e:
+              raise IPPError(f"Balasan HTTP tidak valid ({e})")
+          finally:
+              conn.close()
+          if resp.status != 200:
+              raise IPPError(f"Printer membalas HTTP {resp.status}", resp.status)
+          try:
+              status, _rid, groups = decode_response(data)
+          except Exception as e:  # noqa: BLE001 — balasan bukan IPP
+              raise IPPError(f"Balasan bukan IPP ({e})")
+          if not status_ok(status):
+              raise IPPError(f"IPP status {STATUS_TEXT.get(status, hex(status))}", status)
+          a = {}
+          for gtag, attrs_ in groups:
+              if gtag == TAG_PRINTER:
+                  a.update(attrs_)
+          state = (a.get("printer-state") or [3])[0]
+          colors = list(a.get("marker-colors", []))
+          types = list(a.get("marker-types", []))
+          markers = []
+          for i, (n, l) in enumerate(zip(a.get("marker-names", []), a.get("marker-levels", []))):
+              markers.append({
+                  "name": n, "level": l,
+                  "color": colors[i] if i < len(colors) else "",
+                  "type": types[i] if i < len(types) else "",
+              })
+          return {
+              "state": PRINTER_STATES.get(state, str(state)),
+              "state_reasons": [r for r in a.get("printer-state-reasons", []) if r and r != "none"],
+              "state_message": (a.get("printer-state-message") or [""])[0] or "",
+              "markers": markers,
+          }
+
+  ph_cupsd:
+    content: |
+      # cupsd.conf untuk PrintHub
+      # Disalin ke /etc/cups/cupsd.conf setiap container cups start
+      # (lihat "command" di docker-compose.yml), jadi edit file INI, bukan yang di dalam container.
+
+      LogLevel warn
+      MaxLogSize 1m
+
+      # Dengarkan di semua antarmuka (perangkat dari WiFi lain, Tailscale, dll.)
+      Listen 0.0.0.0:631
+      Listen /run/cups/cups.sock
+
+      # Terima permintaan dengan Host apa pun (IP LAN, IP Tailscale, hostname)
+      ServerAlias *
+
+      # Jaringan rumah: tanpa paksaan TLS, supaya klien IPP & PrintHub bisa login admin via HTTP
+      DefaultEncryption Never
+
+      # Iklankan printer (berguna bila container memakai network_mode: host)
+      Browsing On
+      BrowseLocalProtocols dnssd
+      DefaultShared Yes
+      WebInterface Yes
+
+      DefaultAuthType Basic
+      PreserveJobHistory Yes
+      PreserveJobFiles No
+      MaxJobs 500
+      JobRetryInterval 30
+
+      <Location />
+        Order allow,deny
+        Allow all
+      </Location>
+
+      <Location /admin>
+        AuthType Basic
+        Require user @SYSTEM
+        Order allow,deny
+        Allow all
+      </Location>
+
+      <Location /admin/conf>
+        AuthType Basic
+        Require user @SYSTEM
+        Order allow,deny
+        Allow all
+      </Location>
+
+      <Location /admin/log>
+        AuthType Basic
+        Require user @SYSTEM
+        Order allow,deny
+        Allow all
+      </Location>
+
+      <Policy default>
+        JobPrivateAccess default
+        JobPrivateValues default
+        SubscriptionPrivateAccess default
+        SubscriptionPrivateValues default
+
+        <Limit Create-Job Print-Job Print-URI Validate-Job>
+          Order deny,allow
+        </Limit>
+
+        <Limit Send-Document Send-URI Hold-Job Release-Job Restart-Job Purge-Jobs Set-Job-Attributes Create-Job-Subscription Renew-Subscription Cancel-Subscription Get-Notifications Reprocess-Job Cancel-Current-Job Suspend-Current-Job Resume-Job Cancel-My-Jobs Close-Job CUPS-Move-Job CUPS-Get-Document>
+          Require user @OWNER @SYSTEM
+          Order deny,allow
+        </Limit>
+
+        <Limit CUPS-Add-Modify-Printer CUPS-Delete-Printer CUPS-Add-Modify-Class CUPS-Delete-Class CUPS-Set-Default CUPS-Get-Devices>
+          AuthType Basic
+          Require user @SYSTEM
+          Order deny,allow
+        </Limit>
+
+        <Limit Pause-Printer Resume-Printer Enable-Printer Disable-Printer Pause-Printer-After-Current-Job Hold-New-Jobs Release-Held-New-Jobs Deactivate-Printer Activate-Printer Restart-Printer Shutdown-Printer Startup-Printer Promote-Job Schedule-Job-After Cancel-Jobs CUPS-Accept-Jobs CUPS-Reject-Jobs>
+          AuthType Basic
+          Require user @SYSTEM
+          Order deny,allow
+        </Limit>
+
+        <Limit Cancel-Job CUPS-Authenticate-Job>
+          Require user @OWNER @SYSTEM
+          Order deny,allow
+        </Limit>
+
+        <Limit All>
+          Order deny,allow
+        </Limit>
+      </Policy>
+
+  ph_nginx:
+    content: |
+      # Nginx di depan PrintHub
+      #  - menyajikan file statis (UI + widget Homarr) langsung
+      #  - meneruskan /api/ ke container printhub (Python)
+      #  - mengatur batas ukuran upload dokumen
+      # Tidak ada X-Frame-Options agar widget bisa ditampilkan sebagai iFrame di Homarr.
+
+      upstream printhub_api {
+          server printhub-app:8000;
+          keepalive 8;
+      }
+
+      server {
+          listen 80 default_server;
+          server_name _;
+
+          root /usr/share/printhub;
+          index index.html;
+
+          client_max_body_size 60m;
+          gzip on;
+          gzip_types text/css application/javascript text/javascript application/json image/svg+xml;
+
+          add_header X-Content-Type-Options nosniff always;
+          add_header Referrer-Policy same-origin always;
+
+          location /api/ {
+              proxy_pass http://printhub_api;
+              proxy_http_version 1.1;
+              proxy_set_header Connection "";
+              proxy_set_header Host $$http_host;
+              proxy_set_header X-Forwarded-Host $$host;
+              proxy_set_header X-Real-IP $$remote_addr;
+              proxy_set_header X-Forwarded-For $$proxy_add_x_forwarded_for;
+              proxy_set_header X-Forwarded-Proto $$scheme;
+              proxy_request_buffering on;
+              proxy_read_timeout 120s;
+              proxy_send_timeout 120s;
+          }
+
+          location = /manifest.json { types { } default_type application/manifest+json; }
+
+          location ~* \.(css|js|svg)$$ {
+              expires 1h;
+              add_header Cache-Control "public";
+              add_header X-Content-Type-Options nosniff always;
+          }
+
+          location / {
+              try_files $$uri $$uri/ /index.html;
+              add_header Cache-Control "no-cache";
+              add_header X-Content-Type-Options nosniff always;
+              add_header Referrer-Policy same-origin always;
+          }
+
+          location = /nginx-health { access_log off; return 200 "ok\n"; }
+      }
+
+  ph_index:
+    content: |
+      <!doctype html>
+      <html lang="id">
+      <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>PrintHub</title>
+      <link rel="icon" href="/icon.svg" type="image/svg+xml">
+      <link rel="manifest" href="/manifest.json">
+      <meta name="theme-color" content="#14161a">
+      <link rel="stylesheet" href="/style.css">
+      </head>
+      <body>
+      <header class="top">
+        <div class="brand">
+          <img src="/icon.svg" alt="" width="34" height="34">
+          <div>
+            <h1 id="site-name">PrintHub</h1>
+            <p class="sub">Cetak dari WiFi mana pun di rumah</p>
+          </div>
+        </div>
+        <span id="cups-pill" class="pill">memeriksa…</span>
+      </header>
+
+      <main>
+        <section class="card" id="print-card">
+          <h2>Cetak dokumen</h2>
+          <form id="print-form">
+            <label class="drop" id="drop">
+              <input type="file" name="file" id="file" multiple accept=".pdf,.jpg,.jpeg,.png,.gif,.tif,.tiff,.bmp,.txt,.ps">
+              <span class="drop-big">Pilih atau seret file ke sini</span>
+              <span class="drop-small">PDF, JPG, PNG, TXT · maks <b id="max-mb">50</b> MB</span>
+              <span id="file-list" class="file-list"></span>
+            </label>
+
+            <div class="grid">
+              <label>Printer
+                <select name="printer" id="printer-select" required></select>
+              </label>
+              <label>Salinan
+                <input type="number" name="copies" min="1" max="99" value="1">
+              </label>
+              <label>Sisi kertas
+                <select name="sides">
+                  <option value="">Bawaan printer</option>
+                  <option value="one-sided">Satu sisi</option>
+                  <option value="two-sided-long-edge">Bolak-balik (tepi panjang)</option>
+                  <option value="two-sided-short-edge">Bolak-balik (tepi pendek)</option>
+                </select>
+              </label>
+              <label>Warna
+                <select name="color">
+                  <option value="">Bawaan printer</option>
+                  <option value="color">Berwarna</option>
+                  <option value="monochrome">Hitam putih</option>
+                </select>
+              </label>
+              <label>Halaman
+                <input type="text" name="pages" placeholder="semua · contoh 1-3,5">
+              </label>
+              <label>Nama pengirim
+                <input type="text" name="user" id="user-name" placeholder="mis. Ayah" maxlength="60">
+              </label>
+            </div>
+            <label class="check"><input type="checkbox" name="fit" value="1" checked> Sesuaikan ke ukuran kertas</label>
+            <button type="submit" class="primary" id="print-btn">Cetak</button>
+            <div id="print-result" class="result" role="status"></div>
+          </form>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Printer</h2>
+            <a id="cups-admin" class="ghost" target="_blank" rel="noopener">Admin CUPS ↗</a>
+          </div>
+          <div id="printers" class="printers"><p class="muted">Memuat…</p></div>
+        </section>
+
+        <section class="card">
+          <h2>Kejadian terbaru</h2>
+          <ul id="events" class="events"><li class="muted">Memuat…</li></ul>
+        </section>
+
+        <section class="card">
+          <h2>Antrean cetak</h2>
+          <div id="jobs-active"></div>
+          <details>
+            <summary>Riwayat terakhir</summary>
+            <div id="jobs-recent"></div>
+          </details>
+        </section>
+
+        <section class="card" id="pve-card" hidden>
+          <h2>Proxmox</h2>
+          <div id="pve"></div>
+        </section>
+
+        <section class="card">
+          <details id="add-details">
+            <summary><h2 class="inline">Tambah printer jaringan</h2></summary>
+            <p class="muted">Untuk printer WiFi/LAN modern (AirPrint / IPP Everywhere). Printer USB atau yang butuh driver khusus tambahkan lewat <a id="cups-admin-2" target="_blank" rel="noopener">Admin CUPS</a>.</p>
+            <form id="add-form" class="grid">
+              <label>Nama antrean
+                <input name="name" required placeholder="Epson_L3210" pattern="[A-Za-z0-9_.\-]+">
+              </label>
+              <label>IP printer atau URI
+                <input name="address" required placeholder="192.168.1.30 atau ipp://…/ipp/print">
+              </label>
+              <label>Driver
+                <select name="driver">
+                  <option value="driverless">Driverless (IPP Everywhere)</option>
+                  <option value="raw">Raw (tanpa filter)</option>
+                </select>
+              </label>
+              <label>Lokasi
+                <input name="location" placeholder="Ruang kerja">
+              </label>
+              <button class="primary" type="submit">Tambahkan</button>
+              <div id="add-result" class="result" role="status"></div>
+            </form>
+          </details>
+        </section>
+      </main>
+
+      <dialog id="connect-dlg">
+        <form method="dialog" class="dlg">
+          <h2>Hubungkan perangkat ke <span id="c-name"></span></h2>
+          <p class="muted">Berlaku untuk perangkat di WiFi mana pun yang bisa menjangkau <b id="c-host"></b> (lihat README untuk jaringan terpisah / Tailscale).</p>
+          <dl class="conn">
+            <dt>Semua perangkat (browser)</dt>
+            <dd><code id="c-web"></code><button type="button" class="copy" data-copy="c-web">Salin</button></dd>
+            <dt>Windows · "The printer that I want isn't listed" → pilih printer bersama berdasarkan nama</dt>
+            <dd><code id="c-http"></code><button type="button" class="copy" data-copy="c-http">Salin</button></dd>
+            <dt>macOS / Linux / aplikasi IPP</dt>
+            <dd><code id="c-ipp"></code><button type="button" class="copy" data-copy="c-ipp">Salin</button></dd>
+            <dt>iPhone / iPad (AirPrint lintas jaringan)</dt>
+            <dd><a id="c-ios" class="primary small">Unduh profil AirPrint</a></dd>
+          </dl>
+          <button class="ghost" value="close">Tutup</button>
+        </form>
+      </dialog>
+
+      <script src="/app.js"></script>
+      </body>
+      </html>
+
+  ph_appjs:
+    content: |
+      const $$ = (s) => document.querySelector(s);
+      const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+      const STATE_ID = { idle: "Siap", processing: "Mencetak", stopped: "Berhenti" };
+      const VIA_ID = { ipp: "diperiksa langsung ke printer", tcp: "port printer terjangkau", cups: "status dari CUPS (tidak bisa dicek langsung)" };
+      const JOB_ID = { pending: "Menunggu", held: "Ditahan", processing: "Dicetak", stopped: "Berhenti", canceled: "Dibatalkan", aborted: "Gagal", completed: "Selesai" };
+      let config = {};
+      let printers = [];
+
+      async function api(path, opts = {}) {
+        const r = await fetch(path, opts);
+        let data = {};
+        try { data = await r.json(); } catch { /* bukan JSON */ }
+        if (!r.ok && !data.results) throw new Error(data.error || `HTTP $${r.status}`);
+        return data;
+      }
+
+      function fmtTime(t) {
+        if (!t) return "";
+        return new Date(t * 1000).toLocaleString("id-ID", { dateStyle: "short", timeStyle: "short" });
+      }
+      function fmtClock(t) {
+        if (!t) return "";
+        const d = new Date(t * 1000);
+        const same = d.toDateString() === new Date().toDateString();
+        return d.toLocaleString("id-ID", same ? { timeStyle: "short" } : { dateStyle: "short", timeStyle: "short" });
+      }
+      function fmtBytes(b) {
+        if (!b) return "0";
+        const gb = b / 1024 ** 3;
+        return gb >= 1 ? gb.toFixed(1) + " GB" : (b / 1024 ** 2).toFixed(0) + " MB";
+      }
+      function fmtUptime(s) {
+        const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600);
+        return d ? `$${d} hari $${h} jam` : `$${h} jam $${Math.floor((s % 3600) / 60)} mnt`;
+      }
+
+      // ---------------------------------------------------------------- config
+      async function loadConfig() {
+        config = await api("/api/config");
+        document.title = config.name;
+        $$("#site-name").textContent = config.name;
+        $$("#max-mb").textContent = config.max_upload_mb;
+        $$("#cups-admin").href = config.cups_admin;
+        $$("#cups-admin-2").href = config.cups_admin;
+        if (config.proxmox) { $$("#pve-card").hidden = false; loadProxmox(); setInterval(loadProxmox, 30000); }
+      }
+
+      // ---------------------------------------------------------------- printers
+      async function loadPrinters() {
+        const pill = $$("#cups-pill");
+        try {
+          const d = await api("/api/printers");
+          printers = d.printers;
+          pill.textContent = "CUPS aktif"; pill.className = "pill up";
+          renderPrinters();
+          renderEvents(d.events || []);
+        } catch (e) {
+          pill.textContent = "CUPS tidak terjangkau"; pill.className = "pill down";
+          $$("#printers").innerHTML = `<p class="err" style="color:var(--bad)">$${esc(e.message)}</p>`;
+        }
+      }
+
+      function renderPrinters() {
+        const sel = $$("#printer-select");
+        const prev = sel.value || localStorageGet("printer");
+        sel.innerHTML = printers.length
+          ? printers.map((p) => `<option value="$${esc(p.name)}">$${esc(p.info)}$${p.state === "stopped" ? " (berhenti)" : ""}</option>`).join("")
+          : `<option value="">Belum ada printer</option>`;
+        if (prev && printers.some((p) => p.name === prev)) sel.value = prev;
+
+        if (!printers.length) {
+          $$("#printers").innerHTML = `<p class="muted">Belum ada printer. Tambahkan lewat form di bawah atau Admin CUPS.</p>`;
+          return;
+        }
+        $$("#printers").innerHTML = printers.map((p) => {
+          const isOffline = p.status && p.status.connection === "offline";
+          const markers = (isOffline ? [] : (p.status && p.status.markers.length ? p.status.markers : p.markers)).filter((m) => m.level >= 0).map((m) => `
+            <div class="marker"><span>$${esc(m.name)}</span>
+              <span class="bar"><i style="width:$${Math.min(100, m.level)}%;background:$${esc(m.color || "var(--accent)")}"></i></span>
+              <span>$${m.level}%</span></div>`).join("");
+          const s = p.status;
+          const level = s ? s.level : "unknown";
+          const label = s ? s.label : "Memeriksa…";
+          const warn = [];
+          if (!p.shared) warn.push(`<div class="warn">Belum dibagikan — perangkat lain tidak bisa memakai printer ini. <button class="small ghost" data-share="$${esc(p.name)}">Bagikan sekarang</button></div>`);
+          for (const pr of (s ? s.problems : [])) warn.push(`<div class="prob $${esc(pr.level)}">$${pr.level === "error" ? "✕" : "!"} $${esc(pr.text)}</div>`);
+          if (s && s.can_resume) warn.push(`<div><button class="small ghost" data-resume="$${esc(p.name)}">Lanjutkan antrean</button></div>`);
+          const since = s && level !== "ok" ? ` sejak $${fmtClock(s.since)}` : "";
+          const via = !s ? "" : s.connection === "offline" ? "tidak terjangkau dari server" :
+            `$${VIA_ID[s.via] || ""}$${s.latency_ms != null ? ` · $${s.latency_ms} ms` : ""}`;
+          return `<article class="printer lvl-$${esc(level)}">
+            <div class="row"><b>$${esc(p.info)}</b><span class="badge $${esc(level)}"><i></i>$${esc(label)}$${since}</span></div>
+            <div class="meta">$${esc(p.model)}$${p.location ? " · " + esc(p.location) : ""}</div>
+            <div class="meta">$${esc(p.device_uri)}</div>
+            $${via ? `<div class="meta">$${esc(via)}</div>` : ""}
+            $${markers ? `<div class="markers">$${markers}</div>` : ""}
+            $${warn.join("")}
+            <div class="actions">
+              <button class="small primary" data-connect="$${esc(p.name)}">Hubungkan perangkat</button>
+              <span class="meta">$${p.queued} dalam antrean</span>
+            </div>
+          </article>`;
+        }).join("");
+      }
+
+      function renderEvents(events) {
+        $$("#events").innerHTML = events.length
+          ? events.map((ev) => `<li class="ev $${esc(ev.level)}"><span class="meta">$${fmtClock(ev.t)}</span> $${esc(ev.text)}</li>`).join("")
+          : `<li class="muted">Belum ada perubahan status sejak PrintHub dijalankan.</li>`;
+      }
+
+      $$("#printers").addEventListener("click", async (e) => {
+        const share = e.target.closest("[data-share]");
+        const conn = e.target.closest("[data-connect]");
+        const resume = e.target.closest("[data-resume]");
+        if (resume) {
+          resume.disabled = true; resume.textContent = "Melanjutkan…";
+          try {
+            await api(`/api/printers/$${encodeURIComponent(resume.dataset.resume)}/resume`, { method: "POST" });
+          } catch (err) { alert(err.message); }
+          loadPrinters();
+        }
+        if (share) {
+          share.disabled = true;
+          try {
+            await api(`/api/printers/$${encodeURIComponent(share.dataset.share)}/share`, {
+              method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ shared: true }),
+            });
+            loadPrinters();
+          } catch (err) { alert(err.message); share.disabled = false; }
+        }
+        if (conn) openConnect(conn.dataset.connect);
+      });
+
+      async function openConnect(name) {
+        const d = await api(`/api/connect/$${encodeURIComponent(name)}`);
+        $$("#c-name").textContent = name;
+        $$("#c-host").textContent = d.host;
+        $$("#c-web").textContent = d.web;
+        $$("#c-http").textContent = d.http;
+        $$("#c-ipp").textContent = d.ipp;
+        $$("#c-ios").href = d.ios_profile;
+        $$("#connect-dlg").showModal();
+      }
+      document.querySelectorAll(".copy").forEach((b) => b.addEventListener("click", async () => {
+        const text = $$("#" + b.dataset.copy).textContent;
+        try { await navigator.clipboard.writeText(text); b.textContent = "Tersalin"; }
+        catch { prompt("Salin alamat ini:", text); }
+        setTimeout(() => (b.textContent = "Salin"), 1500);
+      }));
+
+      // ---------------------------------------------------------------- jobs
+      function jobRows(list, cancel) {
+        if (!list.length) return `<p class="muted">$${cancel ? "Tidak ada pekerjaan dalam antrean." : "Belum ada riwayat."}</p>`;
+        return `<div class="table-wrap"><table><thead><tr><th>#</th><th>Dokumen</th><th>Printer</th><th>Status</th><th>Waktu</th>$${cancel ? "<th></th>" : ""}</tr></thead><tbody>
+        $${list.map((j) => `<tr><td>$${j.id}</td><td class="name">$${esc(j.name)}<div class="meta">$${esc(j.user)}</div></td>
+          <td>$${esc(j.printer)}</td><td>$${JOB_ID[j.state] || esc(j.state)}</td>
+          <td class="meta">$${fmtTime(j.completed || j.created)}</td>
+          $${cancel ? `<td><button class="small ghost" data-cancel="$${j.id}">Batal</button></td>` : ""}</tr>`).join("")}
+        </tbody></table></div>`;
+      }
+      async function loadJobs() {
+        try {
+          const d = await api("/api/jobs");
+          $$("#jobs-active").innerHTML = jobRows(d.active, true);
+          $$("#jobs-recent").innerHTML = jobRows(d.recent, false);
+        } catch (e) {
+          $$("#jobs-active").innerHTML = `<p class="muted">$${esc(e.message)}</p>`;
+        }
+      }
+      $$("#jobs-active").addEventListener("click", async (e) => {
+        const b = e.target.closest("[data-cancel]");
+        if (!b || !confirm(`Batalkan pekerjaan #$${b.dataset.cancel}?`)) return;
+        try { await api(`/api/jobs/$${b.dataset.cancel}/cancel`, { method: "POST" }); } catch (err) { alert(err.message); }
+        loadJobs(); loadPrinters();
+      });
+
+      // ---------------------------------------------------------------- print
+      const fileInput = $$("#file");
+      const drop = $$("#drop");
+      function showFiles() {
+        $$("#file-list").textContent = [...fileInput.files].map((f) => f.name).join(", ");
+      }
+      fileInput.addEventListener("change", showFiles);
+      ["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+      ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
+      drop.addEventListener("drop", (e) => { fileInput.files = e.dataTransfer.files; showFiles(); });
+
+      $$("#user-name").value = localStorageGet("user") || "";
+
+      $$("#print-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const out = $$("#print-result");
+        if (!fileInput.files.length) { out.innerHTML = `<span class="err">Pilih file dulu.</span>`; return; }
+        const fd = new FormData(e.target);
+        fd.delete("file");
+        for (const f of fileInput.files) fd.append("file", f, f.name);
+        localStorageSet("printer", fd.get("printer"));
+        localStorageSet("user", fd.get("user"));
+        const btn = $$("#print-btn");
+        btn.disabled = true; btn.textContent = "Mengirim…"; out.textContent = "";
+        try {
+          const d = await api("/api/print", { method: "POST", body: fd });
+          out.innerHTML = d.results.map((r) => r.ok
+            ? `<div class="ok">✓ $${esc(r.file)} → pekerjaan #$${r.job_id}</div>`
+            : `<div class="err">✗ $${esc(r.file)}: $${esc(r.error)}</div>`).join("");
+          if (d.ok) { fileInput.value = ""; showFiles(); }
+        } catch (err) {
+          out.innerHTML = `<span class="err">$${esc(err.message)}</span>`;
+        }
+        btn.disabled = false; btn.textContent = "Cetak";
+        loadJobs(); loadPrinters();
+      });
+
+      // ---------------------------------------------------------------- add printer
+      $$("#add-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const out = $$("#add-result");
+        const body = Object.fromEntries(new FormData(e.target));
+        out.textContent = "Menambahkan… (driverless bisa butuh 10–30 detik)";
+        try {
+          const d = await api("/api/printers", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+          out.innerHTML = `<span class="ok">✓ $${esc(d.name)} ditambahkan ($${esc(d.device_uri)}) dan dibagikan.</span>`;
+          e.target.reset();
+          loadPrinters();
+        } catch (err) {
+          out.innerHTML = `<span class="err">$${esc(err.message)}</span><div class="meta">Jika gagal, tambahkan lewat Admin CUPS (Administration → Add Printer) lalu centang "Share This Printer".</div>`;
+        }
+      });
+
+      // ---------------------------------------------------------------- proxmox
+      async function loadProxmox() {
+        try {
+          const d = await api("/api/proxmox");
+          if (!d.enabled) return;
+          if (d.error) { $$("#pve").innerHTML = `<p class="warn">$${esc(d.error)}</p>`; return; }
+          const n = d.node_status, g = d.guest;
+          let html = `<div class="pve">
+            <div><div class="k">Node $${esc(d.node)} · CPU</div><div class="v">$${n.cpu}%</div></div>
+            <div><div class="k">RAM node</div><div class="v">$${fmtBytes(n.mem_used)} / $${fmtBytes(n.mem_total)}</div></div>
+            <div><div class="k">Uptime node</div><div class="v">$${fmtUptime(n.uptime)}</div></div>`;
+          if (g) html += `
+            <div><div class="k">VM $${esc(g.vmid)} $${esc(g.name)}</div><div class="v">$${esc(g.status)} · $${g.cpu}% CPU</div></div>
+            <div><div class="k">RAM VM</div><div class="v">$${fmtBytes(g.mem_used)} / $${fmtBytes(g.mem_total)}</div></div>`;
+          html += `</div><p class="meta" style="margin-top:10px"><a href="$${esc(d.url)}" target="_blank" rel="noopener">Buka Proxmox ↗</a> $${esc(n.pve)}</p>`;
+          $$("#pve").innerHTML = html;
+        } catch (e) { $$("#pve").innerHTML = `<p class="muted">$${esc(e.message)}</p>`; }
+      }
+
+      // ---------------------------------------------------------------- storage (opsional)
+      function localStorageGet(k) { try { return localStorage.getItem("printhub." + k); } catch { return null; } }
+      function localStorageSet(k, v) { try { localStorage.setItem("printhub." + k, v || ""); } catch { /* abaikan */ } }
+
+      // ---------------------------------------------------------------- start
+      loadConfig().catch(() => {});
+      loadPrinters();
+      loadJobs();
+      setInterval(loadPrinters, 5000);   // status printer hampir real time
+      setInterval(loadJobs, 8000);
+
+  ph_css:
+    content: |
+      :root {
+        --bg: #f3f1ec;
+        --card: #ffffff;
+        --ink: #1d1f23;
+        --muted: #6b6f76;
+        --line: #e2ded5;
+        --accent: #0f7b6c;
+        --accent-ink: #ffffff;
+        --warn: #b26a00;
+        --bad: #c0392b;
+        --good: #1e8a4c;
+        --chip: #efece6;
+        --radius: 14px;
+        color-scheme: light;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #14161a; --card: #1d2026; --ink: #eceae6; --muted: #9a9ea6;
+          --line: #2d3139; --accent: #3ec7ac; --accent-ink: #0d1412; --chip: #262a31;
+          --warn: #f0a640; --bad: #ff6b5b; --good: #5ad08a;
+          color-scheme: dark;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0; background: var(--bg); color: var(--ink);
+        font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      }
+      a { color: var(--accent); }
+      .top {
+        display: flex; align-items: center; justify-content: space-between; gap: 12px;
+        padding: 18px 16px; max-width: 980px; margin: 0 auto;
+      }
+      .brand { display: flex; align-items: center; gap: 12px; }
+      .brand h1 { margin: 0; font-size: 1.35rem; letter-spacing: -0.01em; }
+      .sub { margin: 0; color: var(--muted); font-size: .88rem; }
+      main { max-width: 980px; margin: 0 auto; padding: 0 16px 48px; display: grid; gap: 16px; }
+      .card {
+        background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+        padding: 18px; min-width: 0;
+      }
+      .card h2 { margin: 0 0 14px; font-size: 1.05rem; }
+      h2.inline { display: inline; margin: 0; }
+      .card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+      .muted { color: var(--muted); }
+      .pill {
+        font-size: .8rem; padding: 4px 10px; border-radius: 99px; background: var(--chip);
+        white-space: nowrap; border: 1px solid var(--line);
+      }
+      .pill.up::before, .pill.down::before { content: "●"; margin-right: 6px; }
+      .pill.up::before { color: var(--good); }
+      .pill.down::before { color: var(--bad); }
+
+      .drop {
+        display: grid; gap: 4px; place-items: center; text-align: center;
+        border: 2px dashed var(--line); border-radius: var(--radius); padding: 26px 12px;
+        cursor: pointer; transition: border-color .15s, background .15s; margin-bottom: 14px;
+      }
+      .drop:hover, .drop.over { border-color: var(--accent); background: var(--chip); }
+      .drop input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+      .drop-big { font-weight: 600; }
+      .drop-small { color: var(--muted); font-size: .85rem; }
+      .file-list { font-size: .88rem; color: var(--accent); word-break: break-all; }
+
+      .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+      label { display: grid; gap: 4px; font-size: .85rem; color: var(--muted); }
+      label.check { display: flex; align-items: center; gap: 8px; margin: 12px 0; color: var(--ink); }
+      input, select {
+        font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line);
+        border-radius: 10px; padding: 9px 10px; min-width: 0; width: 100%;
+      }
+      label.check input { width: auto; }
+      input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+      button, .primary, .ghost {
+        font: inherit; cursor: pointer; border-radius: 10px; padding: 10px 16px; border: 1px solid transparent;
+        text-decoration: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      }
+      .primary { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+      .primary:disabled { opacity: .55; cursor: wait; }
+      .ghost { background: transparent; color: var(--ink); border-color: var(--line); }
+      .small { padding: 6px 12px; font-size: .85rem; }
+      #print-btn { width: 100%; padding: 13px; font-size: 1rem; }
+      .result { margin-top: 10px; font-size: .9rem; }
+      .result .ok { color: var(--good); }
+      .result .err { color: var(--bad); }
+
+      .printers { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+      .printer { border: 1px solid var(--line); border-radius: 12px; padding: 14px; display: grid; gap: 8px; min-width: 0; }
+      .printer .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+      .printer b { word-break: break-word; }
+      .state { font-size: .78rem; padding: 2px 8px; border-radius: 99px; background: var(--chip); white-space: nowrap; }
+      .state.idle { color: var(--good); }
+      .state.processing { color: var(--accent); }
+      .state.stopped { color: var(--bad); }
+      .meta { font-size: .82rem; color: var(--muted); word-break: break-all; }
+      .warn { font-size: .82rem; color: var(--warn); }
+      .markers { display: grid; gap: 4px; }
+      .marker { display: grid; grid-template-columns: 70px 1fr 34px; gap: 8px; align-items: center; font-size: .78rem; color: var(--muted); }
+      .bar { height: 6px; background: var(--chip); border-radius: 9px; overflow: hidden; box-shadow: inset 0 0 0 1px var(--line); }
+      .bar i { display: block; height: 100%; border-radius: 9px; }
+      .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+      table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+      th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+      th { color: var(--muted); font-weight: 500; }
+      td.name { word-break: break-word; }
+      .table-wrap { overflow-x: auto; }
+      details summary { cursor: pointer; color: var(--muted); margin-top: 10px; }
+      #add-details summary { margin-top: 0; color: var(--ink); }
+      #add-form { margin-top: 12px; align-items: end; }
+
+      .pve { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+      .pve div { background: var(--chip); border-radius: 10px; padding: 12px; }
+      .pve .k { color: var(--muted); font-size: .8rem; }
+      .pve .v { font-size: 1.15rem; font-weight: 600; }
+
+      dialog { border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); color: var(--ink); padding: 0; width: min(640px, calc(100vw - 32px)); }
+      dialog::backdrop { background: rgb(0 0 0 / .45); }
+      .dlg { padding: 20px; display: grid; gap: 10px; }
+      .dlg h2 { margin: 0; font-size: 1.1rem; }
+      .conn { margin: 0; display: grid; gap: 6px; }
+      .conn dt { font-size: .82rem; color: var(--muted); margin-top: 8px; }
+      .conn dd { margin: 0; display: flex; gap: 8px; align-items: center; min-width: 0; }
+      .conn code { flex: 1; min-width: 0; background: var(--chip); padding: 8px 10px; border-radius: 8px; font-size: .82rem; overflow-x: auto; white-space: nowrap; }
+      .copy { background: var(--chip); color: var(--ink); padding: 7px 10px; font-size: .8rem; border: 1px solid var(--line); }
+
+      /* ---- status printer (online / offline / error) ---- */
+      .badge { display: inline-flex; align-items: center; gap: 6px; font-size: .78rem; padding: 3px 10px; border-radius: 99px; background: var(--chip); white-space: nowrap; border: 1px solid var(--line); }
+      .badge i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+      .badge.ok i { background: var(--good); box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 25%, transparent); }
+      .badge.warning i { background: var(--warn); }
+      .badge.error i, .badge.offline i { background: var(--bad); }
+      .badge.ok { color: var(--good); }
+      .badge.warning { color: var(--warn); }
+      .badge.error, .badge.offline { color: var(--bad); }
+      .printer.lvl-error, .printer.lvl-offline { border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); }
+      .printer.lvl-warning { border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); }
+      .printer.lvl-offline { opacity: .92; }
+      .prob { font-size: .84rem; }
+      .prob.error { color: var(--bad); }
+      .prob.warning { color: var(--warn); }
+      .events { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; font-size: .88rem; }
+      .ev { padding-left: 10px; border-left: 3px solid var(--line); }
+      .ev.ok { border-color: var(--good); }
+      .ev.warning { border-color: var(--warn); }
+      .ev.error, .ev.offline { border-color: var(--bad); }
+      .ev .meta { margin-right: 6px; }
+
+  ph_widget:
+    content: |
+      <!doctype html>
+      <html lang="id">
+      <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>PrintHub widget</title>
+      <style>
+        :root { --ink:#eceae6; --muted:#9a9ea6; --good:#5ad08a; --warn:#f0a640; --bad:#ff6b5b; --acc:#3ec7ac; --chip:rgb(255 255 255 / .07); }
+        @media (prefers-color-scheme: light) { :root { --ink:#1d1f23; --muted:#6b6f76; --good:#1e8a4c; --warn:#b26a00; --bad:#c0392b; --acc:#0f7b6c; --chip:rgb(0 0 0 / .05); } }
+        body.dark { --ink:#eceae6; --muted:#9a9ea6; --good:#5ad08a; --warn:#f0a640; --bad:#ff6b5b; --acc:#3ec7ac; --chip:rgb(255 255 255 / .07); }
+        body.light { --ink:#1d1f23; --muted:#6b6f76; --good:#1e8a4c; --warn:#b26a00; --bad:#c0392b; --acc:#0f7b6c; --chip:rgb(0 0 0 / .05); }
+        html, body { margin:0; background:transparent; color:var(--ink); font:13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+        .wrap { padding:10px; display:grid; gap:8px; }
+        .head { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+        .head a { color:var(--acc); text-decoration:none; font-weight:600; }
+        .muted { color:var(--muted); font-size:12px; }
+        .p { background:var(--chip); border-radius:10px; padding:8px 10px; display:grid; gap:4px; border-left:3px solid var(--muted); }
+        .p.ok { border-left-color:var(--good); } .p.warning { border-left-color:var(--warn); }
+        .p.error, .p.offline { border-left-color:var(--bad); }
+        .row { display:flex; justify-content:space-between; gap:8px; align-items:center; }
+        .name { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+        .s { font-size:12px; white-space:nowrap; display:inline-flex; align-items:center; gap:5px; }
+        .s i { width:8px; height:8px; border-radius:50%; background:var(--muted); }
+        .ok .s { color:var(--good); } .ok .s i { background:var(--good); }
+        .warning .s { color:var(--warn); } .warning .s i { background:var(--warn); }
+        .error .s, .offline .s { color:var(--bad); } .error .s i, .offline .s i { background:var(--bad); }
+        .prob { font-size:12px; }
+        .prob.error { color:var(--bad); } .prob.warning { color:var(--warn); }
+        .bars { display:flex; gap:3px; }
+        .bars i { flex:1; height:5px; border-radius:4px; background:var(--chip); overflow:hidden; position:relative; box-shadow:inset 0 0 0 1px rgb(128 128 128 / .25); }
+        .bars i b { position:absolute; inset:0 auto 0 0; border-radius:4px; }
+        .ev { font-size:12px; border-top:1px solid var(--chip); padding-top:6px; }
+      </style>
+      </head>
+      <body>
+      <div class="wrap">
+        <div class="head"><a href="/" target="_blank" rel="noopener">🖨 PrintHub</a><span class="muted" id="jobs"></span></div>
+        <div id="list" class="muted">Memuat…</div>
+        <div id="ev" class="ev muted" hidden></div>
+      </div>
+      <script>
+        // Tema bisa dipaksa dari Homarr: /widget.html?theme=dark atau ?theme=light
+        // Tampilkan kejadian terakhir: ?events=0 untuk menyembunyikan
+        const q = new URLSearchParams(location.search);
+        if (q.get("theme")) document.body.classList.add(q.get("theme"));
+        const showEvents = q.get("events") !== "0";
+        const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+        const clock = (t) => new Date(t * 1000).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" });
+        async function load() {
+          const list = document.getElementById("list");
+          try {
+            const r = await fetch("/api/status", { cache: "no-store" });
+            const d = await r.json();
+            if (!d.ok) throw new Error(d.error || "CUPS tidak terjangkau");
+            document.getElementById("jobs").textContent = d.active_jobs ? `$${d.active_jobs} antre` : "antrean kosong";
+            list.innerHTML = d.printers.length ? d.printers.map((p) => {
+              const bars = p.markers.map((m) =>
+                `<i title="$${esc(m.name)} $${m.level}%"><b style="width:$${Math.min(100, m.level)}%;background:$${esc(m.color || "var(--acc)")}"></b></i>`).join("");
+              const since = p.level !== "ok" ? ` · sejak $${clock(p.since)}` : "";
+              return `<div class="p $${esc(p.level)}"><div class="row"><span class="name">$${esc(p.info)}</span><span class="s"><i></i>$${esc(p.label)}$${since}</span></div>
+                $${p.problems.slice(0, 2).map((x) => `<div class="prob $${esc(x.level)}">$${esc(x.text)}</div>`).join("")}
+                $${bars && p.connection === "online" ? `<div class="bars">$${bars}</div>` : ""}</div>`;
+            }).join("") : `<span class="muted">Belum ada printer</span>`;
+            const ev = document.getElementById("ev");
+            if (showEvents && d.events.length) { ev.hidden = false; ev.textContent = `$${clock(d.events[0].t)} · $${d.events[0].text}`; } else { ev.hidden = true; }
+          } catch (e) {
+            list.innerHTML = `<div class="p error"><div class="row"><span class="name">CUPS</span><span class="s"><i></i>$${esc(e.message)}</span></div></div>`;
+          }
+        }
+        load(); setInterval(load, 5000);
+      </script>
+      </body>
+      </html>
+
+  ph_icon:
+    content: |
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+        <rect width="64" height="64" rx="14" fill="#0f7b6c"/>
+        <rect x="19" y="11" width="26" height="14" rx="2" fill="#e8f6f2"/>
+        <rect x="10" y="23" width="44" height="22" rx="5" fill="#ffffff"/>
+        <circle cx="46" cy="31" r="2.4" fill="#3ec7ac"/>
+        <rect x="19" y="37" width="26" height="17" rx="2" fill="#e8f6f2" stroke="#0f7b6c" stroke-width="2"/>
+        <path d="M24 43h16M24 48h11" stroke="#0f7b6c" stroke-width="2.4" stroke-linecap="round"/>
+        <path d="M32 4.5c3.6 0 6.8 1.4 9.2 3.6M32 4.5c-3.6 0-6.8 1.4-9.2 3.6" stroke="#bff0e4" stroke-width="2.2" fill="none" stroke-linecap="round"/>
+      </svg>
+
+  ph_manifest:
+    content: |
+      {
+        "name": "PrintHub",
+        "short_name": "PrintHub",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#14161a",
+        "theme_color": "#0f7b6c",
+        "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+      }
+
+x-runtipi:
+  schema_version: 2
